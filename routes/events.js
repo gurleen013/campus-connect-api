@@ -5,6 +5,22 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 
+// Tiny in-memory cache for GET /events (Day 7). Cleared on every write.
+const cache = new Map();
+const CACHE_TTL_MS = 30_000;
+
+function clearCache() {
+    cache.clear();
+}
+
+// Any write (POST, PUT, DELETE) makes cached lists out of date
+router.use((req, res, next) => {
+    if (req.method !== 'GET') {
+        clearCache();
+        res.on('finish', clearCache);
+    }
+    next();
+});
 // One query that builds an event exactly as React expects it
 const SELECT_EVENTS = `
     SELECT e.id, e.title, e.club, e.category,
@@ -37,7 +53,18 @@ async function findEvent(id) {
 }
 
 // GET /events (public) optional filters: ?category=Tech&q=web
+// GET /events (public)
+// Filters: ?category=Tech&q=web   Pagination (optional): ?page=1&limit=2
 router.get('/', async (req, res) => {
+    const cacheKey = req.originalUrl;
+    const hit = cache.get(cacheKey);
+
+    if (hit && hit.expires > Date.now()) {
+        res.set('X-Total-Count', String(hit.total));
+        res.set('X-Cache', 'HIT');
+        return res.json(hit.rows);
+    }
+
     const { category, q } = req.query;
 
     const conditions = [];
@@ -57,11 +84,33 @@ router.get('/', async (req, res) => {
         ? `WHERE ${conditions.join(' AND ')}`
         : '';
 
-    const result = await pool.query(
-        `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id`,
+    const countResult = await pool.query(
+        `SELECT COUNT(*)::int AS total FROM events e ${where}`,
         values
     );
+    const total = countResult.rows[0].total;
 
+    let sql = `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id`;
+    const queryValues = [...values];
+
+    // Only paginate when the client asks for it, so the React app keeps getting every event
+    if (req.query.limit !== undefined) {
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        queryValues.push(limit, (page - 1) * limit);
+        sql += ` LIMIT $${queryValues.length - 1} OFFSET $${queryValues.length}`;
+    }
+
+    const result = await pool.query(sql, queryValues);
+
+    cache.set(cacheKey, {
+        rows: result.rows,
+        total,
+        expires: Date.now() + CACHE_TTL_MS,
+    });
+
+    res.set('X-Total-Count', String(total));
+    res.set('X-Cache', 'MISS');
     res.json(result.rows);
 });
 
